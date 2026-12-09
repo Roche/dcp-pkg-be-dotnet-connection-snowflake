@@ -324,6 +324,8 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
 
         public async Task ValidateConnectionString(JsonObject connectionString)
         {
+            SnowflakeTokenProvider.ClearFallbackCache();
+
             const string query = "Select 1 as value";
 
             var responseQuery = await _queryExecutor.ExecuteAsync<int>(connectionString, query, null, null);
@@ -339,6 +341,11 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
         protected virtual Task ValidateDatabaseSchema(JsonObject connectionString)
         {
             return Task.CompletedTask;
+        }
+
+        public static void ClearTokenCache()
+        {
+            SnowflakeTokenProvider.ClearFallbackCache();
         }
 
         public async Task<SnowflakeGenericResponse<T>> ExecuteQueryAsync<T>(

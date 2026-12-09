@@ -3,12 +3,14 @@ using OpenDCP.Framework.Connections.Datasource.Snowflake.Models;
 using OpenDCP.Framework.Exceptions;
 using OpenDCP.Framework.HttpClient;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace OpenDCP.Framework.Connections.Datasource.Snowflake
@@ -16,49 +18,70 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
     internal sealed class SnowflakeTokenProvider
     {
         private const string TokenCacheKey = "snowflakeTokenDetails";
-        private readonly DCPHttpClient _httpClient;
-        private readonly IMemoryCache? _memoryCache;
+        private static readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new();
+        private static readonly IMemoryCache _fallbackCache = new MemoryCache(new MemoryCacheOptions());
 
+        private readonly DCPHttpClient _httpClient;
+        private readonly IMemoryCache _memoryCache;
 
         public SnowflakeTokenProvider(DCPHttpClient httpClient, IMemoryCache? memoryCache = null)
         {
             _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-            _memoryCache = memoryCache;
+            _memoryCache = memoryCache ?? _fallbackCache;
         }
 
-
-        public async Task<string> GetTokenAsync(JsonObject connectionString)
+        public async Task<string> GetTokenAsync(JsonObject connectionString, CancellationToken cancellationToken = default)
         {
-            if (_memoryCache != null && IsTokenValid())
+            if (TryGetValidToken(out var cachedToken))
             {
-                return _memoryCache.Get<SnowflakeTokenDetails>(TokenCacheKey)!.OauthToken;
+                return cachedToken;
             }
 
+            var semaphore = _locks.GetOrAdd(TokenCacheKey, _ => new SemaphoreSlim(1, 1));
+            await semaphore.WaitAsync(cancellationToken);
+            try
+            {
+                // Double-check after acquiring lock so parallel callers reuse the newly fetched token
+                if (TryGetValidToken(out cachedToken))
+                {
+                    return cachedToken;
+                }
 
-            var token = await FetchOAuthToken(connectionString);
-            return token.OauthToken;
+                var token = await FetchOAuthTokenAsync(connectionString);
+                return token.OauthToken;
+            }
+            finally
+            {
+                semaphore.Release();
+            }
         }
 
-
-        private bool IsTokenValid()
+        internal static void ClearFallbackCache()
         {
-            var token = _memoryCache?.Get<SnowflakeTokenDetails>(TokenCacheKey);
-            return token != null && token.ExpiresAt > DateTime.UtcNow;
+            if (_fallbackCache is MemoryCache cache)
+            {
+                cache.Clear();
+            }
         }
 
-
-        private async Task<SnowflakeTokenDetails> FetchOAuthToken(JsonObject cs)
+        private bool TryGetValidToken(out string oauthToken)
         {
-            string role;
+            if (_memoryCache.TryGetValue<SnowflakeTokenDetails>(TokenCacheKey, out var token)
+                && token != null
+                && token.ExpiresAt > DateTime.UtcNow)
+            {
+                oauthToken = token.OauthToken;
+                return true;
+            }
 
-            if (!string.IsNullOrEmpty(cs["Role"]?.ToString()))
-            {
-                role = "role:" + cs["Role"]?.ToString();
-            }
-            else
-            {
-                role = "role-any";
-            }
+            oauthToken = string.Empty;
+            return false;
+        }
+
+        private async Task<SnowflakeTokenDetails> FetchOAuthTokenAsync(JsonObject cs)
+        {
+            var roleValue = cs["Role"]?.ToString();
+            var role = !string.IsNullOrEmpty(roleValue) ? $"role:{roleValue}" : "role-any";
 
             var payload = new Dictionary<string, string>
             {
@@ -68,25 +91,30 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
                 { "password", GetMandatoryField(cs, "Password") }
             };
 
-            var content = new FormUrlEncodedContent(payload);
+            using var content = new FormUrlEncodedContent(payload);
 
-            var response = await _httpClient.PostAsync(
+            using var response = await _httpClient.PostAsync(
                 GetMandatoryField(cs, "OAuthUrl"),
                 content,
                 h =>
                 {
                     if (!string.IsNullOrEmpty(_httpClient.OriginHeader))
+                    {
                         h.Add("Origin", _httpClient.OriginHeader);
-
+                    }
 
                     h.Authorization = CreateBasicAuthHeader(cs);
                 });
 
+            var responseBody = await response.Content.ReadAsStringAsync();
+
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"OAuth token request failed: {response.StatusCode}");
+            {
+                throw new InvalidOperationException(
+                    $"OAuth token request failed: {response.StatusCode}. Response: {responseBody}");
+            }
 
-
-            var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            using var json = JsonDocument.Parse(responseBody);
             var expiresIn = json.RootElement.GetProperty("expires_in").GetDouble();
 
             var token = new SnowflakeTokenDetails
@@ -95,14 +123,13 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
                 ExpiresAt = DateTime.UtcNow.AddSeconds(expiresIn - 60)
             };
 
-            _memoryCache?.Set(TokenCacheKey, token, token.ExpiresAt);
+            _memoryCache.Set(TokenCacheKey, token, token.ExpiresAt);
 
             return token;
         }
 
         private static string GetMandatoryField(JsonObject obj, string key) =>
             obj[key]?.ToString() ?? throw new DCPBadRequestException($"Missing field: {key}");
-
 
         private static AuthenticationHeaderValue CreateBasicAuthHeader(JsonObject cs)
         {
