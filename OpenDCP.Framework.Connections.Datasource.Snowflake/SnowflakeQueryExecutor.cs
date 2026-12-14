@@ -32,6 +32,11 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
             _tokenProvider = new SnowflakeTokenProvider(_httpClient, memoryCache);
         }
 
+        public void ClearCache()
+        {
+            _tokenProvider.ClearCache();
+        }
+
         public async Task<SnowflakeGenericResponse<T>> ExecuteAsync<T>(
             JsonObject connectionString,
             string query,

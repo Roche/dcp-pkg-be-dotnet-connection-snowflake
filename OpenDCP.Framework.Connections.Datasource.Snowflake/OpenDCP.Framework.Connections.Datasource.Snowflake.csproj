@@ -5,7 +5,7 @@
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/Roche/dcp-pkg-be-dotnet-connection-snowflake</RepositoryUrl>
     <PackageProjectUrl>https://open-dcp.ai/</PackageProjectUrl>
-    <Version>0.3.1</Version>
+    <Version>0.3.2</Version>
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
   </PropertyGroup>

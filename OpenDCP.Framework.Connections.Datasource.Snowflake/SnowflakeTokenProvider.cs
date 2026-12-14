@@ -19,7 +19,8 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
     {
         private const string TokenCacheKey = "snowflakeTokenDetails";
         private static readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new();
-        private static readonly IMemoryCache _fallbackCache = new MemoryCache(new MemoryCacheOptions());
+        private readonly IMemoryCache _fallbackCache = new MemoryCache(new MemoryCacheOptions());
+        private static readonly ConcurrentBag<WeakReference<IMemoryCache>> _activeCaches = new();
 
         private readonly DCPHttpClient _httpClient;
         private readonly IMemoryCache _memoryCache;
@@ -28,6 +29,11 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
         {
             _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
             _memoryCache = memoryCache ?? _fallbackCache;
+
+            if (memoryCache != null)
+            {
+                _activeCaches.Add(new WeakReference<IMemoryCache>(memoryCache));
+            }
         }
 
         public async Task<string> GetTokenAsync(JsonObject connectionString, CancellationToken cancellationToken = default)
@@ -56,8 +62,16 @@ namespace OpenDCP.Framework.Connections.Datasource.Snowflake
             }
         }
 
-        internal static void ClearFallbackCache()
+        internal void ClearCache()
         {
+            foreach (var weakRef in _activeCaches)
+            {
+                if (weakRef.TryGetTarget(out var injectedCache))
+                {
+                    injectedCache.Remove(TokenCacheKey);
+                }
+            }
+
             if (_fallbackCache is MemoryCache cache)
             {
                 cache.Clear();
